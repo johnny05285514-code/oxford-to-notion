@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### v1.6.2
+
+- 修复后台同步返回旧数据时，刚导入的词从「最近导入」消失的问题，适用于单词和批量导入。
+- Keep newly imported words visible when a background sync returns stale history, for both single and batch imports.
+
 ### v1.6.1
 
 - 合并 Notion 正文与管理块的写入请求。缓存有效且正文能一次写入时，新词从 4 次 Notion 请求减少到 2 次。

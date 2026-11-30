@@ -784,6 +784,29 @@ def test_stale_sync_cannot_overwrite_import_and_queues_one_refresh(monkeypatch):
     window.close()
 
 
+def test_post_import_sync_can_still_lag_and_must_keep_new_word(monkeypatch):
+    old, new = item("old"), item("afterwards")
+    snapshots = iter([[old], [old], [new, old], [old]])
+    _app, window, _saved = make_window(
+        monkeypatch, history=[old], history_adder=lambda *_: [new, old],
+        recent_sync_func=lambda: next(snapshots), enable_recent_sync=True,
+    )
+    writes = []
+    window.history_replacer = lambda records: writes.append(records) or records
+    window.finish_success(ImportResult(new.word, new.page_url, new.oxford_url))
+    window.recent_sync_thread_pool.jobs[0].run()
+    window.recent_sync_thread_pool.jobs[1].run()
+    assert window.current_history == [new, old]
+    assert writes[-1] == [new, old]
+    window.start_recent_sync(force=True)
+    window.recent_sync_thread_pool.jobs[2].run()
+    assert window.current_history == [new, old]
+    window.start_recent_sync(force=True)
+    window.recent_sync_thread_pool.jobs[3].run()
+    assert window.current_history == [old]
+    window.close()
+
+
 def test_cache_failure_shows_remote_records_and_specific_notice(monkeypatch):
     fresh = [item("fresh")]
     _app, window, _saved = make_window(

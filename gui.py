@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from threading import Event
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 from PySide6.QtCore import QObject, QPointF, QRunnable, QSize, QThreadPool, QTimer, Qt, QUrl, Signal, Slot
@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 from app_paths import resource_path, updates_directory
 from app_version import CURRENT_VERSION
 from exceptions import AppError
-from history_store import ImportHistoryItem, add_history_item, read_history, replace_history_items
+from history_store import MAX_HISTORY_ITEMS, ImportHistoryItem, add_history_item, read_history, replace_history_items
 from i18n import Translator, detect_system_language, localize_error
 from import_service import DependencyCache, ImportResult, import_word
 from language_menu import LanguageMenuButton
@@ -411,6 +411,7 @@ def launch_update_package(path: Path) -> None:
 
 
 RECENT_SYNC_INTERVAL_SECONDS = 60.0
+RECENT_IMPORT_GRACE_SECONDS = 300.0
 
 
 class RecentSyncSignals(QObject):
@@ -483,6 +484,7 @@ class OxfordToNotionWindow(QMainWindow):
         self._last_recent_sync_attempt: float | None = None
         self.current_page_url = ""
         self.current_history: list[ImportHistoryItem] = []
+        self._pending_recent_imports: dict[str, tuple[ImportHistoryItem, float]] = {}
         self.update_info: UpdateInfo | None = None
         self._settings_test_values: tuple[str, str] | None = None
         self._status_key = "ready"
@@ -1003,10 +1005,13 @@ class OxfordToNotionWindow(QMainWindow):
     @Slot(str, str)
     def complete_setup(self, token: str, database: str) -> None:
         try:
+            previous_database = read_notion_settings().notion_database_value
             save_notion_settings(token, database)
         except AppError as exc:
             self.wizard_page.show_error_source(str(exc))
             return
+        if database.strip() != previous_database:
+            self._pending_recent_imports.clear()
         self.show_main_page()
         self.set_status_key("setup_complete", "#15803d", success=True)
         self.start_recent_sync(force=True)
@@ -1053,20 +1058,33 @@ class OxfordToNotionWindow(QMainWindow):
         if self._cleanup_retry is not None:
             self.set_status_key("saved_cleanup_failed", "#b45309")
         self.open_button.show()
+        self.record_import_history(result)
+        self.start_recent_sync(force=True)
+        self.word_entry.clear()
+        self.word_entry.setFocus()
+
+    def record_import_history(self, result: ImportResult) -> bool:
+        saved = True
         try:
             items = self.history_adder(result.word, result.page_url, result.oxford_url)
         except OSError:
+            saved = False
             newest = ImportHistoryItem(
                 result.word, result.page_url,
                 datetime.now(timezone.utc).isoformat(), result.oxford_url,
             )
             existing = [item for item in self.current_history if item.word != result.word]
-            items = [newest, *existing][:100]
+            items = [newest, *existing][:MAX_HISTORY_ITEMS]
             self.show_recent_notice("recent_cache_failed")
+        word = result.word.strip().lower()
+        imported = next((item for item in items if item.word == word and item.page_url == result.page_url), None)
+        if imported is not None:
+            self._pending_recent_imports.pop(word, None)
+            self._pending_recent_imports[word] = (imported, self.recent_sync_clock() + RECENT_IMPORT_GRACE_SECONDS)
+            if len(self._pending_recent_imports) > MAX_HISTORY_ITEMS:
+                del self._pending_recent_imports[next(iter(self._pending_recent_imports))]
         self.refresh_history(items)
-        self.start_recent_sync(force=True)
-        self.word_entry.clear()
-        self.word_entry.setFocus()
+        return saved
 
     @Slot(str)
     def finish_error(self, message: str) -> None:
@@ -1270,6 +1288,7 @@ class OxfordToNotionWindow(QMainWindow):
             self._recent_sync_pending = False
             self.start_recent_sync(force=True)
             return
+        items = self._preserve_pending_imports(items)
         try:
             self.history_replacer(items)
         except OSError:
@@ -1277,6 +1296,28 @@ class OxfordToNotionWindow(QMainWindow):
         else:
             self.recent_sync_notice.hide()
         self.refresh_history(items)
+
+    def _preserve_pending_imports(self, items: list[ImportHistoryItem]) -> list[ImportHistoryItem]:
+        def imported_at(item: ImportHistoryItem) -> datetime:
+            timestamp = datetime.fromisoformat(item.imported_at)
+            return timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+
+        remote_by_word = {item.word: item for item in reversed(items)}
+        now = self.recent_sync_clock()
+        for word, (local, deadline) in list(self._pending_recent_imports.items()):
+            remote = remote_by_word.get(word)
+            # Notion stamps the entry before the local import finishes.
+            confirmed = (
+                remote is not None and remote.page_url == local.page_url
+                and imported_at(remote) >= imported_at(local) - timedelta(seconds=5)
+            )
+            if now >= deadline or confirmed:
+                del self._pending_recent_imports[word]
+        if not self._pending_recent_imports:
+            return items
+        pending = [entry for entry, _ in reversed(self._pending_recent_imports.values())]
+        remote = [item for item in items if item.word not in self._pending_recent_imports]
+        return sorted([*pending, *remote], key=imported_at, reverse=True)[:MAX_HISTORY_ITEMS]
 
     @Slot(str)
     def fail_recent_sync(self, _message: str) -> None:
@@ -1521,7 +1562,10 @@ class OxfordToNotionWindow(QMainWindow):
         selected_target = self.history_target_combo.currentData()
         diagnostics_enabled = self.performance_diagnostics_checkbox.isChecked()
         try:
+            previous_database = read_notion_settings().notion_database_value
             save_notion_settings(self.token_entry.text(), self.database_entry.text())
+            if self.database_entry.text().strip() != previous_database:
+                self._pending_recent_imports.clear()
             save_history_link_target(selected_target)
             save_performance_diagnostics(diagnostics_enabled)
         except AppError as exc:

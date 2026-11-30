@@ -90,12 +90,8 @@ class BatchImportDialog(QDialog):
         self.table.setItem(self.row, 1, QTableWidgetItem(self.text(stage, **values)))
 
     def success(self, result):
-        try:
-            items = self.owner.history_adder(result.word, result.page_url, result.oxford_url)
-            self.owner.refresh_history(items)
-            message = self.text("batch_success")
-        except OSError:
-            message = self.text("recent_cache_failed")
+        saved = self.owner.record_import_history(result)
+        message = self.text("batch_success" if saved else "recent_cache_failed")
         if result.cleanup_retry:
             message = self.text("saved_cleanup_failed")
             self.action(self.row, "retry_cleanup", result.cleanup_retry)
