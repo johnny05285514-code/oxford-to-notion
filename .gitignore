@@ -3,6 +3,7 @@
 !.env.example
 history.json
 update-state.json
+notion-schema-cache.json
 
 .venv/
 venv/

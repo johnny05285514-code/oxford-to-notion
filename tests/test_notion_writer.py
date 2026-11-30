@@ -1,12 +1,13 @@
 from datetime import date, datetime, timezone
+from dataclasses import replace
 
 import pytest
 import httpx
-from notion_client.errors import RequestTimeoutError
+from notion_client.errors import APIErrorCode, APIResponseError, RequestTimeoutError
 
 from exceptions import NotionSchemaError, NotionSyncError, NotionWriteError
 from models import Definition, WordEntry
-from notion_writer import NotionWriter, build_blocks, build_properties, rich_text
+from notion_writer import NotionWriter, SchemaCacheFile, build_blocks, build_properties, rich_text
 
 
 ENTRY = WordEntry(
@@ -156,9 +157,8 @@ def test_upsert_creates_new_page():
     name, kwargs = client.pages.calls[-1]
     assert name == "create"
     assert kwargs["parent"] == {"type": "data_source_id", "data_source_id": "data-source-id"}
-    assert "children" not in kwargs
-    first_append = client.blocks.children.calls[0]
-    assert first_append[1]["children"][0]["type"] == "toggle"
+    assert kwargs["children"][0]["toggle"]["children"] == build_blocks(ENTRY)
+    assert client.blocks.children.calls == []
 
 
 def test_upsert_updates_existing_page_without_deleting_unmanaged_children():
@@ -178,7 +178,9 @@ def test_upsert_updates_existing_page_without_deleting_unmanaged_children():
 
     assert url == "https://notion/existing"
     assert ("delete", {"block_id": "old-block"}) not in client.blocks.calls
-    assert client.blocks.children.calls[-1][0] == "append"
+    appends = [kwargs for name, kwargs in client.blocks.children.calls if name == "append"]
+    assert len(appends) == 1
+    assert appends[0]["children"][0]["toggle"]["children"] == build_blocks(ENTRY)
     update = next(kwargs for name, kwargs in client.pages.calls if name == "update")
     assert update["properties"]["Added Date"]["date"]["start"] == "2026-09-01"
 
@@ -211,6 +213,7 @@ def test_list_recent_queries_one_sorted_page_and_normalizes_records():
     name, kwargs = client.data_sources.calls[-1]
     assert name == "query"
     assert kwargs["page_size"] == 100
+    assert kwargs["filter_properties"] == ["Word", "Source URL", "Added Date"]
     assert kwargs["sorts"] == [
         {"property": "Added Date", "direction": "descending"}
     ]
@@ -352,7 +355,7 @@ def test_failed_replacement_keeps_old_managed_content():
     _configure_managed_append(client, child_error=RequestTimeoutError())
 
     with pytest.raises(NotionWriteError):
-        NotionWriter(client, "database-id").upsert(ENTRY)
+        NotionWriter(client, "database-id").upsert(large_entry())
 
     deleted_ids = [
         kwargs["block_id"] for name, kwargs in client.blocks.calls if name == "delete"
@@ -382,7 +385,7 @@ def test_failed_property_update_removes_new_managed_content():
 def test_upsert_records_notion_check_and_write_durations():
     client = FakeClient([])
     _configure_managed_append(client)
-    ticks = iter((0.0, 1.0, 3.5, 5.0))
+    ticks = iter((0.0, 3.5, 5.0))
 
     writer = NotionWriter(client, "database-id", clock=lambda: next(ticks))
     writer.upsert(ENTRY)
@@ -402,3 +405,126 @@ def test_upsert_wraps_httpx_transport_errors():
         NotionWriter(client, "database-id").upsert(ENTRY)
 
     assert "endpoint detail" not in str(error.value)
+def large_entry(count=261):
+    return replace(ENTRY, definitions=(replace(ENTRY.definitions[0], examples=("example",) * (count - 5)),))
+
+
+@pytest.mark.parametrize("count", [182, 261])
+def test_large_new_page_batched_in_order(count):
+    entry = large_entry(count)
+    client = FakeClient([])
+    client.blocks.children.responses["list"] = {"results": [_managed_toggle("managed")]}
+    NotionWriter(client, "database-id").upsert(entry)
+    first = client.pages.calls[0][1]["children"][0]["toggle"]["children"]
+    rest = [kwargs["children"] for name, kwargs in client.blocks.children.calls if name == "append"]
+    assert len(first) == 100 and all(len(batch) <= 100 for batch in rest)
+    assert first + [block for batch in rest for block in batch] == build_blocks(entry)
+    assert len(build_blocks(entry)) == count
+
+
+def test_failed_new_page_overflow_archives_page():
+    client = FakeClient([])
+    client.blocks.children.responses["list"] = {"results": [_managed_toggle("managed")]}
+    client.blocks.children.responses["append"] = RequestTimeoutError()
+    with pytest.raises(NotionWriteError):
+        NotionWriter(client, "database-id").upsert(large_entry())
+    assert client.pages.calls[-1] == ("update", {"page_id": "new-page", "archived": True})
+
+
+def test_persistent_schema_leaves_only_query_and_create(tmp_path):
+    store = SchemaCacheFile(tmp_path / "schema.json")
+    NotionWriter(FakeClient([]), "database-id", schema_store=store).validate_connection()
+    client = FakeClient([])
+    NotionWriter(client, "database-id", schema_store=store).upsert(ENTRY)
+    assert not client.databases.calls
+    assert [name for name, _ in client.data_sources.calls] == ["query"]
+    assert [name for name, _ in client.pages.calls] == ["create"]
+    assert not client.blocks.children.calls
+
+
+def test_existing_result_skips_query():
+    client = FakeClient([])
+    NotionWriter(client, "database-id").upsert(ENTRY, existing=[])
+    assert [name for name, _ in client.data_sources.calls] == ["retrieve"]
+
+
+def missing_source():
+    response = httpx.Response(404, request=httpx.Request("POST", "https://api.notion.test/query"))
+    return APIResponseError(response, "missing source", APIErrorCode.ObjectNotFound)
+
+
+@pytest.mark.parametrize("operation", ["upsert", "list_recent", "find_existing"])
+def test_stale_data_source_retries_once(tmp_path, operation):
+    client = FakeClient([])
+    store = SchemaCacheFile(tmp_path / "schema.json")
+    store.save("database-id", "old-source", REQUIRED_SCHEMA)
+    def query(**kwargs):
+        if kwargs["data_source_id"] == "old-source":
+            raise missing_source()
+        return {"results": []}
+    client.data_sources.responses["query"] = query
+    writer = NotionWriter(client, "database-id", schema_store=store)
+    args = {"upsert": (ENTRY,), "list_recent": (), "find_existing": (ENTRY.word,)}
+    getattr(writer, operation)(*args[operation])
+    assert len(client.databases.calls) == 1
+    assert [kw["data_source_id"] for name, kw in client.data_sources.calls if name == "query"] == [
+        "old-source", "data-source-id",
+    ]
+    assert store.load("database-id")[0] == "data-source-id"
+
+
+def test_missing_cached_field_fetches_fresh_schema(tmp_path):
+    client = FakeClient([])
+    store = SchemaCacheFile(tmp_path / "schema.json")
+    store.save("database-id", "data-source-id", {})
+    NotionWriter(client, "database-id", schema_store=store).upsert(ENTRY)
+    assert len(client.databases.calls) == 1
+    assert store.load("database-id")[1] == REQUIRED_SCHEMA
+
+
+def test_fresh_schema_request_failure_is_not_retried(tmp_path):
+    client = FakeClient([])
+    client.data_sources.responses["query"] = missing_source()
+    writer = NotionWriter(client, "database-id", schema_store=SchemaCacheFile(tmp_path / "schema.json"))
+    with pytest.raises(NotionWriteError):
+        writer.upsert(ENTRY)
+    assert len(client.databases.calls) == 1
+    assert [name for name, _ in client.data_sources.calls] == ["retrieve", "query"]
+
+
+def test_schema_file_rejects_other_ids_expiry_and_corrupt_json(tmp_path):
+    now = [100.0]
+    path = tmp_path / "cache.json"
+    store = SchemaCacheFile(path, clock=lambda: now[0])
+    store.save("db", "source", REQUIRED_SCHEMA)
+    assert store.load("db") == ("source", REQUIRED_SCHEMA)
+    assert store.load("other") is None
+    now[0] += 7 * 86400
+    assert store.load("db") is None
+    path.write_text("{broken", encoding="utf-8")
+    assert store.load("db") is None
+    store.clear()
+    assert not path.exists()
+
+
+def test_large_payload_reduces_nested_batch_without_losing_content(monkeypatch):
+    import notion_writer
+    monkeypatch.setattr(notion_writer, "_MAX_REQUEST_BYTES", 1000)
+    blocks = build_blocks(large_entry(182))
+    payload, remaining = notion_writer._nested_payload(blocks)
+    first = payload["children"][0]["toggle"]["children"]
+    assert 0 < len(first) < 100
+    assert notion_writer._fits_request(payload)
+    assert first + remaining == blocks
+
+
+def test_failed_archive_does_not_replay_page_creation(tmp_path):
+    client = FakeClient([])
+    store = SchemaCacheFile(tmp_path / "schema.json")
+    store.save("database-id", "data-source-id", REQUIRED_SCHEMA)
+    client.blocks.children.responses["list"] = {"results": [_managed_toggle("managed")]}
+    client.blocks.children.responses["append"] = missing_source()
+    client.pages.responses["update"] = RequestTimeoutError()
+    with pytest.raises(NotionWriteError):
+        NotionWriter(client, "database-id", schema_store=store).upsert(large_entry())
+    assert [name for name, _ in client.pages.calls] == ["create", "update"]

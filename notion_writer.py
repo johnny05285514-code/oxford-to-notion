@@ -1,12 +1,16 @@
+import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from time import perf_counter, monotonic
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import perf_counter, monotonic, time
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from notion_client.errors import APIResponseError, HTTPResponseError, RequestTimeoutError
+from notion_client.errors import APIErrorCode, APIResponseError, HTTPResponseError, RequestTimeoutError
 
 from exceptions import NotionSchemaError, NotionSyncError, NotionWriteError
 from history_store import ImportHistoryItem
@@ -15,6 +19,8 @@ from models import WordEntry
 
 RICH_TEXT_LIMIT = 2000
 BLOCK_BATCH_SIZE = 100
+_MAX_REQUEST_BYTES = 500_000
+_UNQUERIED = object()
 MANAGED_BLOCK_TITLE = "Oxford content — managed by Oxford to Notion"
 REQUIRED_SCHEMA = {
     "Name": "title",
@@ -89,13 +95,74 @@ def build_blocks(entry: WordEntry) -> list[dict[str, Any]]:
     return blocks
 
 
-def build_managed_container() -> dict[str, Any]:
+def build_managed_container(children=None) -> dict[str, Any]:
     """Return the marker block that owns only app-generated Oxford content."""
+    toggle = {"rich_text": rich_text(MANAGED_BLOCK_TITLE)}
+    if children is not None:
+        toggle["children"] = children[:BLOCK_BATCH_SIZE]
     return {
         "object": "block",
         "type": "toggle",
-        "toggle": {"rich_text": rich_text(MANAGED_BLOCK_TITLE)},
+        "toggle": toggle,
     }
+
+
+def _fits_request(payload):
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= _MAX_REQUEST_BYTES
+
+
+def _nested_payload(blocks, **page_fields):
+    first = blocks[:BLOCK_BATCH_SIZE]
+    while True:
+        payload = {**page_fields, "children": [build_managed_container(first)]}
+        if not first or _fits_request(payload):
+            return payload, blocks[len(first):]
+        first = first[:len(first) // 2]
+
+
+class SchemaCacheFile:
+    def __init__(self, path: Path, clock=None):
+        self.path = Path(path)
+        self.clock = clock or time
+
+    def load(self, database_id):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if data["database_id"] != database_id or not 0 <= self.clock() - data["saved_at"] < 7 * 86400:
+                return None
+            source_id = data["data_source_id"]
+            types = data["property_types"]
+            if not isinstance(source_id, str) or not source_id or not all(isinstance(value, str) for value in types.values()):
+                return None
+            return source_id, {name: {"type": value} for name, value in types.items()}
+        except Exception:
+            return None
+
+    def save(self, database_id, data_source_id, schema):
+        temporary = None
+        try:
+            data = dict(database_id=database_id, data_source_id=data_source_id,
+                        property_types={name: prop["type"] for name, prop in schema.items()},
+                        saved_at=self.clock())
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=self.path.parent, delete=False, mode="w", encoding="utf-8") as stream:
+                temporary = Path(stream.name)
+                json.dump(data, stream)
+            os.replace(temporary, self.path)
+        except Exception:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def clear(self):
+        try:
+            self.path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 class NotionWriter:
@@ -106,6 +173,7 @@ class NotionWriter:
         today: Callable[[], date] = lambda: datetime.now(timezone.utc),
         clock: Callable[[], float] = perf_counter,
         cache_clock: Callable[[], float] = monotonic,
+        schema_store: SchemaCacheFile | None = None,
     ) -> None:
         self.client = client
         self.database_id = database_id
@@ -115,13 +183,15 @@ class NotionWriter:
         self.cache_clock = cache_clock
         self._schema_cache = None
         self._schema_cached_at = 0.0
+        self.schema_store = schema_store
+        self._used_cached_schema = False
         self.pending_cleanup = []
         self.progress = lambda _stage, **_values: None
 
     def validate_connection(self) -> str:
         """Validate database access and schema without writing any data."""
-        self._schema_cache = None
-        data_source_id, schema = self._resolve_data_source()
+        self._clear_schema()
+        data_source_id, schema = self._resolve_data_source(allow_cache=False)
         self._validate_schema(schema)
         return data_source_id
 
@@ -162,8 +232,8 @@ class NotionWriter:
 
     def list_recent(self, limit: int = 100) -> list[ImportHistoryItem]:
         bounded_limit = max(1, min(limit, 100))
-        try:
-            data_source_id, schema = self._resolve_data_source()
+        def read(allow_cache):
+            data_source_id, schema = self._resolve_data_source(allow_cache)
             self._validate_schema(schema)
             items = []
             cursor = None
@@ -173,6 +243,7 @@ class NotionWriter:
                     data_source_id=data_source_id,
                     sorts=[{"property": "Added Date", "direction": "descending"}],
                     page_size=bounded_limit,
+                    filter_properties=["Word", "Source URL", "Added Date"],
                 )
                 if cursor:
                     kwargs["start_cursor"] = cursor
@@ -188,6 +259,8 @@ class NotionWriter:
                     break
                 seen_cursors.add(cursor)
             return items[:bounded_limit]
+        try:
+            return self._with_schema_refresh(read)
         except NotionSchemaError:
             self._schema_cache = None
             raise
@@ -201,25 +274,35 @@ class NotionWriter:
             self._schema_cache = None
             raise NotionSyncError("Notion recent history request failed.") from exc
 
-    def upsert(self, entry: WordEntry) -> str:
+    def _query_existing(self, data_source_id, word):
+        return self.client.data_sources.query(
+            data_source_id=data_source_id,
+            filter={"property": "Word", "rich_text": {"equals": word}},
+            page_size=1,
+        ).get("results", [])
+
+    def find_existing(self, word):
+        def find(allow_cache):
+            data_source_id, schema = self._resolve_data_source(allow_cache)
+            self._validate_schema(schema)
+            return self._query_existing(data_source_id, word)
+
+        return self._with_schema_refresh(find)
+
+    def upsert(self, entry: WordEntry, existing=_UNQUERIED) -> str:
         self.last_timing = None
         self.pending_cleanup = []
         self.progress("stage_notion")
         started_at = self.clock()
-        try:
-            data_source_id, schema = self._resolve_data_source()
+        def write(allow_cache):
+            data_source_id, schema = self._resolve_data_source(allow_cache)
             self._validate_schema(schema)
-            self.clock()
-            existing = self.client.data_sources.query(
-                data_source_id=data_source_id,
-                filter={"property": "Word", "rich_text": {"equals": entry.word}},
-                page_size=1,
-            ).get("results", [])
+            matches = self._query_existing(data_source_id, entry.word) if existing is _UNQUERIED or not allow_cache else existing
             checked_at = self.clock()
             blocks = build_blocks(entry)
             self.progress("stage_save")
-            if existing:
-                page = existing[0]
+            if matches:
+                page = matches[0]
                 old_managed_ids = self._managed_child_ids(page["id"])
                 unchanged = len(old_managed_ids) == 1 and self._same_content(
                     self._list_children(old_managed_ids[0]), blocks
@@ -235,24 +318,31 @@ class NotionWriter:
                         if not unchanged:
                             self.client.blocks.delete(block_id=new_managed_id)
                     except Exception:
-                        pass
+                        # An incomplete rollback makes replaying the write unsafe.
+                        self._used_cached_schema = False
                     raise
                 self.pending_cleanup = [block_id for block_id in old_managed_ids if block_id != new_managed_id]
                 self.retry_cleanup()
                 page_url = updated.get("url") or page.get("url") or page["id"]
 
             else:
-                page = self.client.pages.create(
+                payload, remaining = _nested_payload(
+                    blocks,
                     parent={"type": "data_source_id", "data_source_id": data_source_id},
                     properties=build_properties(entry, self.today()),
                 )
+                page = self.client.pages.create(**payload)
                 try:
-                    self._append_managed_container(page["id"], blocks)
+                    if remaining:
+                        managed_ids = self._managed_child_ids(page["id"])
+                        if len(managed_ids) != 1:
+                            raise NotionWriteError("Notion did not return a unique managed content block.")
+                        self._append_batches(managed_ids[0], remaining)
                 except Exception:
                     try:
                         self.client.pages.update(page_id=page["id"], archived=True)
                     except Exception:
-                        pass
+                        self._used_cached_schema = False
                     raise
                 page_url = page.get("url") or page["id"]
 
@@ -262,6 +352,8 @@ class NotionWriter:
                 write_seconds=finished_at - checked_at,
             )
             return page_url
+        try:
+            return self._with_schema_refresh(write)
         except NotionSchemaError:
             self._schema_cache = None
             raise
@@ -275,9 +367,37 @@ class NotionWriter:
             self._schema_cache = None
             raise NotionWriteError("Notion API request failed. Check the token, database sharing, and permissions.") from exc
 
-    def _resolve_data_source(self) -> tuple[str, dict[str, Any]]:
-        if self._schema_cache is not None and self.cache_clock() - self._schema_cached_at < 300:
-            return self._schema_cache
+    def _clear_schema(self):
+        self._schema_cache = None
+        if self.schema_store is not None:
+            self.schema_store.clear()
+
+    def _with_schema_refresh(self, operation):
+        try:
+            return operation(True)
+        except (NotionSchemaError, APIResponseError) as exc:
+            if not self._used_cached_schema:
+                raise
+            if isinstance(exc, APIResponseError) and exc.code not in {
+                APIErrorCode.ObjectNotFound, APIErrorCode.ValidationError,
+            }:
+                raise
+            self._clear_schema()
+            return operation(False)
+
+    def _resolve_data_source(self, allow_cache=True) -> tuple[str, dict[str, Any]]:
+        self._used_cached_schema = False
+        if allow_cache:
+            if self._schema_cache is not None and self.cache_clock() - self._schema_cached_at < 300:
+                self._used_cached_schema = True
+                return self._schema_cache
+            if self.schema_store is not None:
+                cached = self.schema_store.load(self.database_id)
+                if cached is not None:
+                    self._used_cached_schema = True
+                    self._schema_cache = cached
+                    self._schema_cached_at = self.cache_clock()
+                    return cached
         database = self.client.databases.retrieve(database_id=self.database_id)
         sources = database.get("data_sources", [])
         if not sources:
@@ -288,6 +408,8 @@ class NotionWriter:
         self._validate_schema(schema)
         self._schema_cache = data_source_id, schema
         self._schema_cached_at = self.cache_clock()
+        if self.schema_store is not None:
+            self.schema_store.save(self.database_id, data_source_id, schema)
         return self._schema_cache
 
     @staticmethod
@@ -354,27 +476,33 @@ class NotionWriter:
     def _append_managed_container(
         self, page_id: str, blocks: list[dict[str, Any]]
     ) -> str:
+        payload, remaining = _nested_payload(blocks)
         response = self.client.blocks.children.append(
             block_id=page_id,
-            children=[build_managed_container()],
+            **payload,
         )
         results = response.get("results", [])
         if not results or not results[0].get("id"):
             raise NotionWriteError("Notion did not return the new managed content block.")
         managed_id = results[0]["id"]
         try:
-            self._append_batches(managed_id, blocks)
+            self._append_batches(managed_id, remaining)
         except Exception:
             try:
                 self.client.blocks.delete(block_id=managed_id)
             except Exception:
-                pass
+                self._used_cached_schema = False
             raise
         return managed_id
 
     def _append_batches(self, page_id: str, blocks: list[dict[str, Any]]) -> None:
-        for index in range(0, len(blocks), BLOCK_BATCH_SIZE):
+        index = 0
+        while index < len(blocks):
+            batch = blocks[index:index + BLOCK_BATCH_SIZE]
+            while len(batch) > 1 and not _fits_request({"children": batch}):
+                batch = batch[:len(batch) // 2]
             self.client.blocks.children.append(
                 block_id=page_id,
-                children=blocks[index : index + BLOCK_BATCH_SIZE],
+                children=batch,
             )
+            index += len(batch)

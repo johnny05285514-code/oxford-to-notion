@@ -3,6 +3,8 @@ from pathlib import Path
 import pytest
 import requests
 
+from app_version import CURRENT_VERSION
+
 from exceptions import OxfordBlockedError, OxfordNetworkError, WordNotFoundError
 from oxford_client import OxfordClient, build_oxford_search_url
 
@@ -39,7 +41,7 @@ def test_lookup_builds_safe_url_and_sets_user_agent():
     entry = client.lookup("Brutality")
 
     assert session.calls[0][0].endswith("/definition/english/brutality")
-    assert "Oxford-to-Notion/1.5.1" in session.headers["User-Agent"]
+    assert session.headers["User-Agent"] == f"Oxford-to-Notion/{CURRENT_VERSION} (+low-frequency personal use)"
     assert entry.word == "brutality"
 
 

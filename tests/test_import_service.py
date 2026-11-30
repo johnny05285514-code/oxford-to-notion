@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from threading import Event
 
 import pytest
 
@@ -22,6 +23,37 @@ class FakeNotion:
     def upsert(self, entry):
         self.received_entry = entry
         return "https://notion.test/page"
+
+
+@pytest.mark.parametrize(("headword", "query_fails", "reuse"), [
+    ("emit", False, True), ("emission", False, False), ("emit", True, False),
+])
+def test_overlapped_prequery_reused_only_for_matching_headword(headword, query_fails, reuse):
+    started = Event()
+    oxford_started = Event()
+    matches = [{"id": "existing"}]
+    options = []
+
+    def find(word):
+        assert word == "emit"
+        started.set()
+        assert oxford_started.wait(2)
+        if query_fails:
+            raise RuntimeError("Notion unavailable")
+        return matches
+
+    def lookup(word):
+        assert started.wait(2)
+        oxford_started.set()
+        return SimpleNamespace(word=headword, source_url="https://oxford.test/emit")
+
+    def upsert(entry, **kwargs):
+        options.append(kwargs)
+        return "https://notion.test/page"
+
+    import_word("Emit", oxford=SimpleNamespace(lookup=lookup),
+                notion=SimpleNamespace(find_existing=find, upsert=upsert))
+    assert options == ([{"existing": matches}] if reuse else [{}])
 
 
 def test_import_word_normalizes_and_returns_result():

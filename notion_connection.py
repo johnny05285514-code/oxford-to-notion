@@ -12,8 +12,9 @@ from notion_client.errors import (
 )
 
 from config import normalize_notion_database_id
+from import_service import notion_schema_cache_path
 from exceptions import NotionConnectionError, NotionSchemaError
-from notion_writer import NotionWriter
+from notion_writer import NotionWriter, SchemaCacheFile
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +39,7 @@ def check_notion_connection(
 
     database_id = normalize_notion_database_id(raw_database)
     client = client_factory(auth=token)
-    writer = NotionWriter(client, database_id)
+    writer = NotionWriter(client, database_id, schema_store=SchemaCacheFile(notion_schema_cache_path()))
 
     try:
         data_source_id = writer.validate_connection()

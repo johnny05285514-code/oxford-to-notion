@@ -4,6 +4,8 @@ from urllib.parse import quote
 
 import requests
 
+from app_version import CURRENT_VERSION
+
 from exceptions import (
     OxfordBlockedError,
     OxfordNetworkError,
@@ -52,7 +54,7 @@ class OxfordClient:
         self.progress = lambda _stage, **_values: None
         self.session.headers.update(
             {
-                "User-Agent": "Oxford-to-Notion/1.5.1 (+low-frequency personal use)",
+                "User-Agent": f"Oxford-to-Notion/{CURRENT_VERSION} (+low-frequency personal use)",
                 "Accept-Language": "en-GB,en;q=0.9",
             }
         )

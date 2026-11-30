@@ -26,6 +26,10 @@ def update_state_path() -> Path:
     return app_directory() / "update-state.json"
 
 
+def notion_schema_cache_path() -> Path:
+    return app_directory() / "notion-schema-cache.json"
+
+
 def updates_directory() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Caches" / "Oxford to Notion" / "Updates"

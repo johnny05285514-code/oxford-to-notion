@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Any
@@ -7,9 +8,13 @@ from contextlib import contextmanager
 
 from notion_client import Client
 
+from app_paths import notion_schema_cache_path
 from config import Settings
-from notion_writer import NotionWriter
+from notion_writer import NotionWriter, SchemaCacheFile
 from oxford_client import OxfordClient, normalize_word
+
+
+_notion_lookup_pool = ThreadPoolExecutor(max_workers=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,9 +53,7 @@ class DependencyCache:
                     self.value[1].client.close()
                 self.value = None
                 self.key = None
-                self.value = (OxfordClient(), NotionWriter(
-                    Client(auth=settings.notion_token), settings.notion_database_id,
-                ))
+                self.value = (OxfordClient(), _build_writer(settings))
                 self.key = key
             yield self.value
 
@@ -80,10 +83,13 @@ class DependencyCache:
             return notion.list_recent(limit=100)
 
 
+def _build_writer(settings: Settings) -> NotionWriter:
+    return NotionWriter(Client(auth=settings.notion_token), settings.notion_database_id,
+                        schema_store=SchemaCacheFile(notion_schema_cache_path()))
+
+
 def build_dependencies() -> tuple[OxfordClient, NotionWriter]:
-    settings = Settings.from_env()
-    notion_client = Client(auth=settings.notion_token)
-    return OxfordClient(), NotionWriter(notion_client, settings.notion_database_id)
+    return OxfordClient(), _build_writer(Settings.from_env())
 
 
 def import_word(
@@ -102,9 +108,26 @@ def import_word(
 
     started_at = clock()
     normalized_word = normalize_word(word)
-    entry = oxford.lookup(normalized_word)
+    finder = getattr(notion, "find_existing", None)
+    future = _notion_lookup_pool.submit(finder, normalized_word) if callable(finder) else None
+    try:
+        entry = oxford.lookup(normalized_word)
+    except BaseException:
+        if future is not None and not future.cancel():
+            # The caller can reuse or close this writer as soon as we return.
+            wait((future,))
+        raise
     oxford_finished_at = clock()
-    page_url = notion.upsert(entry)
+    upsert_options = {}
+    if future is not None:
+        try:
+            existing = future.result()
+        except Exception:
+            pass  # Regular upsert will resolve and report any persistent Notion failure.
+        else:
+            if entry.word == normalized_word:
+                upsert_options["existing"] = existing
+    page_url = notion.upsert(entry, **upsert_options)
     finished_at = clock()
     notion_timing = getattr(notion, "last_timing", None)
     notion_check_seconds = getattr(notion_timing, "check_seconds", 0.0)
