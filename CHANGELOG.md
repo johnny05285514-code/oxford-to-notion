@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- 合并 Notion 正文与管理块的写入请求。缓存有效且正文能一次写入时，新词从 4 次 Notion 请求减少到 2 次。
+- Oxford 查词与 Notion 查重并行。数据库结构缓存可跨启动使用，最长保留 7 天，失效时自动刷新。
+- 最近导入同步仅请求需要的字段。Oxford 请求的 User-Agent 使用当前应用版本。
+- Write dictionary content together with its managed block. With a valid cache and a body that fits in one request, importing a new word takes two Notion requests instead of four.
+- Run the Oxford lookup and Notion duplicate check in parallel. Reuse the local schema cache across restarts for up to seven days and refresh it when stale.
+- Fetch only the fields needed for recent history. Use the current app version in the Oxford User-Agent.
+
 ### v1.6.0
 
 - 单词导入失败后显示失败阶段，并支持重试原单词。
